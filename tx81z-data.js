@@ -22,6 +22,25 @@
 
   const BANKS = ["I", "A", "B", "C", "D"];
 
+  /* ---- parameter-change maps ---------------------------------------------
+   * [field, highest legal value] for each parameter number, in dump order: a
+   * parameter change addresses the same offsets as the VCED / ACED / PCED
+   * dumps. Used to mirror the unit's front-panel edits; test.html checks that
+   * these line up with the encoders in tx81z-core.js.
+   */
+  const VCED_OP_PARAMS = [["ar", 31], ["d1r", 31], ["d2r", 31], ["rr", 15], ["d1l", 15], ["ls", 99],
+    ["rs", 3], ["ebs", 7], ["ame", 1], ["kvs", 7], ["out", 99], ["crs", 63], ["det", 6]];
+  const VCED_COMMON_PARAMS = [["alg", 7], ["fb", 7], ["lfs", 99], ["lfd", 99], ["pmd", 99], ["amd", 99],
+    ["sync", 1], ["lfw", 3], ["pms", 7], ["ams", 3], ["trps", 48], ["mono", 1], ["pbr", 12],
+    ["portm", 1], ["portt", 99], ["fcvol", 99], ["sus", 1], ["porta", 1], ["chorus", 1],
+    ["mwp", 99], ["mwa", 99], ["bcp", 99], ["bca", 99], ["bcpb", 99], ["bceb", 99]];
+  const ACED_OP_PARAMS = [["fix", 1], ["fixrg", 7], ["fin", 15], ["opw", 7], ["shft", 3]];
+  const ACED_COMMON_PARAMS = [["rev", 7], ["fcp", 99], ["fca", 99]];
+  // null = the two voice-number bytes (bank bit, low 7 bits), handled on their own
+  const PCED_INST_PARAMS = [["maxnotes", 8], null, null, ["ch", 16], ["low", 127], ["high", 127],
+    ["det", 14], ["shift", 48], ["vol", 99], ["out", 3], ["lfo", 3], ["micro", 1]];
+  const PCED_COMMON_PARAMS = [["microtable", 12], ["assign", 1], ["effect", 3], ["microkey", 11]];
+
   /* ---- frequency ratio tables (Edisyn, via Matt Gregory / the-all.org) --- */
 
   const FREQUENCY_RATIOS = [0.50, 0.71, 0.78, 0.87, 1.00, 1.41, 1.57, 1.73, 2.00, 2.82, 3.00, 3.14, 3.46, 4.00, 4.24, 4.71, 5.00, 5.19, 5.65, 6.00, 6.28, 6.92, 7.00, 7.07, 7.85, 8.00, 8.48, 8.65, 9.00, 9.42, 9.89, 10.00, 10.38, 10.99, 11.00, 11.30, 12.00, 12.11, 12.56, 12.72, 13.00, 13.84, 14.00, 14.10, 14.13, 15.00, 15.55, 15.57, 15.70, 16.96, 17.27, 17.30, 18.37, 18.84, 19.03, 19.78, 20.41, 20.76, 21.20, 21.98, 22.49, 23.55, 24.22, 25.95];
@@ -137,6 +156,8 @@
 
   root.TXD = {
     GROUP_VCED, GROUP_ACED, GROUP_PCED, OP_SLOT, BANKS,
+    VCED_OP_PARAMS, VCED_COMMON_PARAMS, ACED_OP_PARAMS, ACED_COMMON_PARAMS,
+    PCED_INST_PARAMS, PCED_COMMON_PARAMS,
     FREQUENCY_RATIOS, FREQUENCY_RATIOS_MAX, fineRatio, fixedFrequency,
     LFO_WAVES, EG_SHIFTS, OP_WAVE_COUNT, REVERB_RATES,
     OUT_ASSIGN, LFO_SELECT, EFFECTS, ASSIGN_MODES, MICROTUNE_TABLES, KEYS,

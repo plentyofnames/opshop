@@ -134,6 +134,143 @@ const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   t("splitSysex finds 2 messages", parts.length === 2 && parts[0].length === 41 && parts[1].length === 101);
 }
 
+/* single-patch files: a VCED with no ACED before it starts from the init voice */
+{
+  const dx = TXD.initVoice(); dx.name = "DX21 VOICE"; dx.alg = 3;
+  const [, dxVced] = TXC.voiceDumps(0, dx);
+  const full = TXD.initVoice(); full.name = "FULL"; full.rev = 7;
+  full.ops.forEach((o) => { o.opw = 5; o.fix = 1; o.shft = 2; });
+  const [a, v] = TXC.voiceDumps(0, full).map((m) => TXC.classify(m));
+  const lone = TXC.classify(dxVced);
+  t("VCED-only file decodes onto the init voice", eq(TXC.singlesFromMessages([lone]).voice, dx));
+  t("ACED+VCED file round-trips", eq(TXC.singlesFromMessages([a, v]).voice, full));
+  t("a later VCED-only voice keeps nothing of an earlier ACED", eq(TXC.singlesFromMessages([a, v, lone]).voice, dx));
+  const none = TXC.singlesFromMessages([a]);
+  t("an ACED alone is not a voice", none.voice === null && none.perf === null);
+  const p = TXD.initPerformance(); p.name = "P";
+  const both = TXC.singlesFromMessages([TXC.classify(TXC.perfDump(0, p)), a, v]);
+  t("a file with a voice and a performance yields both", eq(both.voice, full) && eq(both.perf, p));
+}
+
+/* values the unit never holds are settled on decode */
+{
+  const v = TXD.initVoice();
+  v.ops[0].rr = 0;
+  v.ops[1].crs = 2; v.ops[2].crs = 10;
+  const aced = TXC.encodeAcedData(v);
+  aced[TXD.OP_SLOT[1] * 5 + 2] = 12;      // raw fine bytes: the encoder would clamp OP2's itself
+  aced[TXD.OP_SLOT[2] * 5 + 2] = 12;
+  const vced = TXC.encodeVcedData(v);
+  const back = TXC.decodeVced(vced, TXC.decodeAced(aced, TXD.initVoice()));
+  t("release rate 0 decodes as 1", back.ops[0].rr === 1, back.ops[0].rr);
+  t("fine is held to 7 while coarse < 4", back.ops[1].fin === 7, back.ops[1].fin);
+  t("fine above 7 is kept when coarse >= 4", back.ops[2].fin === 12, back.ops[2].fin);
+  // the ACED arrives first: it must not be clamped against the previous voice's coarse
+  const prev = TXD.initVoice(); prev.ops[2].crs = 1;
+  const after = TXC.decodeVced(vced, TXC.decodeAced(aced, prev));
+  t("ACED fine isn't clamped by the previous voice's coarse", after.ops[2].fin === 12, after.ops[2].fin);
+  t("VMEM release rate 0 decodes as 1", TXC.decodeVmemVoice(new Uint8Array(128)).ops.every((o) => o.rr === 1));
+}
+
+/* PMEM: pack a performance by hand into a 76-byte slot and decode it */
+{
+  const d = new Uint8Array(76);
+  d[0] = (2 << 5) | (1 << 4) | 5;      // inst 1: out=2, voice bank bit, maxnotes=5
+  d[1] = 7;                            // voice low bits -> 128 + 7
+  d[2] = (3 << 5) | 16;                // lfo=3, ch=omni
+  d[3] = 36; d[4] = 96; d[5] = 9;
+  d[6] = (1 << 6) | 30;                // microtune on, shift=30
+  d[7] = 88;
+  d[8] = 15;                           // inst 2: max notes out of range
+  d[64] = 9;
+  d[65] = (11 << 3) | (2 << 1) | 1;    // key=B effect=2 assign=1
+  for (let i = 0; i < 10; i++) d[66 + i] = "PMEM PERF ".charCodeAt(i);
+  const p = TXC.decodePmemPerf(d), s = p.insts[0];
+  t("PMEM instrument fields", s.maxnotes === 5 && s.voice === 135 && s.out === 2 && s.lfo === 3 && s.ch === 16 &&
+    s.low === 36 && s.high === 96 && s.det === 9 && s.shift === 30 && s.micro === 1 && s.vol === 88, JSON.stringify(s));
+  t("PMEM common", p.microtable === 9 && p.microkey === 11 && p.effect === 2 && p.assign === 1 && p.name === "PMEM PERF");
+  t("PMEM max notes is held to 8", p.insts[1].maxnotes === 8, p.insts[1].maxnotes);
+  d[65] = 15 << 3;
+  t("PMEM microtune key is held to 11", TXC.decodePmemPerf(d).microkey === 11);
+}
+
+/* checksums on classify */
+{
+  const [aced, vced] = TXC.voiceDumps(0, TXD.initVoice());
+  const pced = TXC.perfDump(0, TXD.initPerformance());
+  t("valid dumps report ok", TXC.classify(aced).ok && TXC.classify(vced).ok && TXC.classify(pced).ok);
+  const bad = vced.slice(); bad[20] ^= 1;
+  const cb = TXC.classify(bad);
+  t("a corrupted dump classifies but reports !ok", cb && cb.type === "vced" && cb.ok === false);
+  const vmem = new Uint8Array(4104);
+  vmem.set([0xf0, 0x43, 0x00, 0x04, 0x20, 0x00]); vmem[6] = 31; vmem[4103] = 0xf7;
+  vmem[4102] = TXC.checksum(vmem, 6, 4102);
+  t("VMEM checksum covers its 4096 bytes", TXC.classify(vmem).type === "vmem" && TXC.classify(vmem).ok);
+  vmem[4000] = 1;
+  t("VMEM corruption is reported", TXC.classify(vmem).ok === false);
+  const pmem = new Uint8Array(2450);
+  pmem.set([0xf0, 0x43, 0x00, 0x7e, 0x13, 0x0a]); pmem[2449] = 0xf7;
+  for (let i = 0; i < 10; i++) pmem[6 + i] = "LM  8976PM".charCodeAt(i);
+  pmem[2448] = TXC.checksum(pmem, 6, 2448);
+  t("PMEM checksum covers header + 2432 bytes", TXC.classify(pmem).type === "pmem" && TXC.classify(pmem).ok);
+}
+
+/* parameter-change mirror: the pp maps must agree with the encoders */
+{
+  // each parameter set to its top value by a parameter change must land on
+  // the byte the encoder writes for that pp
+  const v = TXD.initVoice(), wrong = [];
+  const vmax = (pp) => (pp < 52 ? TXD.VCED_OP_PARAMS[pp % 13] : TXD.VCED_COMMON_PARAMS[pp - 52])[1];
+  for (let pp = 0; pp < 77; pp++) {
+    if (!TXC.applyVoiceParam(v, TXD.GROUP_VCED, pp, vmax(pp)) || TXC.encodeVcedData(v)[pp] !== vmax(pp)) wrong.push("v" + pp);
+  }
+  const amax = (pp) => (pp < 20 ? TXD.ACED_OP_PARAMS[pp % 5] : TXD.ACED_COMMON_PARAMS[pp - 20])[1];
+  for (let pp = 0; pp < 23; pp++) {
+    if (!TXC.applyVoiceParam(v, TXD.GROUP_ACED, pp, amax(pp)) || TXC.encodeAcedData(v)[pp] !== amax(pp)) wrong.push("a" + pp);
+  }
+  for (let i = 0; i < 10; i++) TXC.applyVoiceParam(v, TXD.GROUP_VCED, 77 + i, "MIRRORNAME".charCodeAt(i));
+  for (let i = 0; i < 6; i++) TXC.applyVoiceParam(v, TXD.GROUP_VCED, 87 + i, 50 + i);
+  t("VCED/ACED parameter numbers match the encoders", wrong.length === 0, wrong.join(" "));
+  t("mirrored name and PEG bytes", v.name === "MIRRORNAME" && eq(v.peg, [50, 51, 52, 53, 54, 55]));
+
+  const p = TXD.initPerformance(), pwrong = [];
+  for (let pp = 0; pp < 100; pp++) {
+    const spec = pp < 96 ? TXD.PCED_INST_PARAMS[pp % 12] : TXD.PCED_COMMON_PARAMS[pp - 96];
+    if (!spec) continue;                 // the two voice-number bytes, below
+    if (!TXC.applyPerfParam(p, pp, spec[1]) || TXC.encodePcedData(p)[pp] !== spec[1]) pwrong.push(pp);
+  }
+  for (let i = 0; i < 10; i++) TXC.applyPerfParam(p, 100 + i, "MIRRORPERF".charCodeAt(i));
+  t("PCED parameter numbers match the encoder", pwrong.length === 0, pwrong.join(" "));
+  t("mirrored performance name", p.name === "MIRRORPERF");
+
+  // out-of-range and unknown messages
+  const w = TXD.initVoice();
+  TXC.applyVoiceParam(w, TXD.GROUP_VCED, 52, 9);
+  TXC.applyVoiceParam(w, TXD.GROUP_VCED, 3, 0);            // slot 0 = OP4 release rate
+  t("mirrored values are held to their range", w.alg === 7 && w.ops[3].rr === 1, w.alg + " " + w.ops[3].rr);
+  t("messages that aren't parameters are refused",
+    TXC.applyVoiceParam(w, TXD.GROUP_ACED, 68, 127) === false &&      // remote switch
+    TXC.applyVoiceParam(w, TXD.GROUP_VCED, 93, 1) === false &&
+    TXC.applyVoiceParam(w, 0x11, 0, 1) === false &&
+    TXC.applyPerfParam(TXD.initPerformance(), 110, 1) === false);
+
+  // voice number = two messages; right whichever arrives, in either order
+  const q = TXD.initPerformance(), s = q.insts[0];
+  s.voice = 105; TXC.applyPerfParam(q, 1, 1); TXC.applyPerfParam(q, 2, 5);
+  t("voice number: bank bit then low bits", s.voice === 133, s.voice);
+  s.voice = 133; TXC.applyPerfParam(q, 2, 105); TXC.applyPerfParam(q, 1, 0);
+  t("voice number: low bits then bank bit", s.voice === 105, s.voice);
+  s.voice = 132;
+  t("voice number: low bits alone keep the bank", TXC.applyPerfParam(q, 2, 5) === true && s.voice === 133, s.voice);
+  s.voice = 5;
+  t("voice number: bank bit alone keeps the low bits", TXC.applyPerfParam(q, 1, 1) === true && s.voice === 133, s.voice);
+  s.voice = 105;
+  t("voice number: a half-way value isn't reported as shown",
+    TXC.applyPerfParam(q, 1, 1) === false && TXC.applyPerfParam(q, 2, 5) === true && s.voice === 133);
+  TXC.applyPerfParam(q, 12 + 2, 9);
+  t("voice number addresses the right instrument", q.insts[1].voice === 9 && s.voice === 133);
+}
+
 const h = document.createElement("h3");
 h.textContent = failures ? failures + " FAILURES" : "All tests passed";
 h.className = failures ? "fail" : "ok";

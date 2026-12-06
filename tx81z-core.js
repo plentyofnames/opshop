@@ -2,7 +2,9 @@
  * tx81z-core.js — pure, DOM-free sysex layer for the Yamaha TX81Z
  *
  * Every function is a pure transform (bytes <-> plain objects); no DOM, no
- * Web MIDI, no localStorage. Framing transcribed from Edisyn's Yamaha4Op
+ * Web MIDI, no localStorage. The one exception to "pure" is the pair
+ * applyVoiceParam / applyPerfParam, which edit the object they are handed.
+ * Framing transcribed from Edisyn's Yamaha4Op
  * implementation, which corrects several errors in the TX81Z manual:
  *   - voice dump request header is 2n, not 0n
  *   - PCED parameter group is 0x10, not 0x13
@@ -35,6 +37,13 @@
     let s = 0;
     for (let i = start; i < end; i++) s = (s + bytes[i]) & 0xff;
     return (256 - s) & 0x7f;
+  }
+
+  // A bulk dump states its own length (two 7-bit bytes after the format byte)
+  // and ends with a checksum over exactly that many bytes.
+  function checksumOk(msg) {
+    const end = 6 + (((msg[4] & 127) << 7) | (msg[5] & 127));
+    return end < msg.length && checksum(msg, 6, end) === (msg[end] & 127);
   }
 
   function cleanName(str) {
@@ -126,6 +135,19 @@
     return [aced, vced];
   }
 
+  // Two values the unit never holds but dumps and files can carry: release
+  // rate 0 (its range is 1-15) and fine above 7 while coarse is below 4.
+  // Settle them once the coarse values are known, so what the editor shows is
+  // what it would send. (Not in decodeAced: the ACED arrives before its VCED,
+  // when the coarse values still belong to the previous voice.)
+  function tidyVoice(v) {
+    for (const o of v.ops) {
+      if (o.rr < 1) o.rr = 1;
+      if (o.crs < 4 && o.fin > 7) o.fin = 7;
+    }
+    return v;
+  }
+
   // d = 93 VCED data bytes; merges into (a copy of) voice object v.
   function decodeVced(d, v) {
     const out = JSON.parse(JSON.stringify(v));
@@ -147,7 +169,7 @@
     out.bca = c(22); out.bcpb = c(23); out.bceb = c(24);
     out.name = readName(d, 77);
     out.peg = Array.from({ length: 6 }, (_, i) => d[87 + i] & 127);
-    return out;
+    return tidyVoice(out);
   }
 
   // d = 23 ACED data bytes; merges into (a copy of) voice object v.
@@ -233,7 +255,7 @@
     v.name = readName(d, 57);
     v.peg = Array.from({ length: 6 }, (_, i) => d[67 + i] & 127);
     v.rev = d[81] & 7; v.fcp = Math.min(d[82] & 127, 99); v.fca = Math.min(d[83] & 127, 99);
-    return v;
+    return tidyVoice(v);
   }
 
   // msg = full VMEM sysex (F0 43 0n 04 20 00 [4096] ck F7) -> 32 voices.
@@ -245,7 +267,7 @@
     const p = D.initPerformance();
     p.insts.forEach((s, i) => {
       const b = i * 8;
-      s.maxnotes = d[b] & 15;
+      s.maxnotes = Math.min(d[b] & 15, 8);
       s.voice = (((d[b] >> 4) & 1) << 7 | (d[b + 1] & 127)) % 160;
       s.out = (d[b] >> 5) & 3;
       s.ch = Math.min(d[b + 2] & 31, 16); s.lfo = (d[b + 2] >> 5) & 3;
@@ -255,7 +277,7 @@
       s.vol = Math.min(d[b + 7] & 127, 99);
     });
     p.microtable = Math.min(d[64] & 15, 12);
-    p.assign = d[65] & 1; p.effect = (d[65] >> 1) & 3; p.microkey = (d[65] >> 3) & 15;
+    p.assign = d[65] & 1; p.effect = (d[65] >> 1) & 3; p.microkey = Math.min((d[65] >> 3) & 15, 11);
     p.name = readName(d, 66);
     return p;
   }
@@ -272,7 +294,9 @@
     return true;
   }
 
-  // msg = one complete sysex message. Returns {type, ...} or null.
+  // msg = one complete sysex message. Returns {type, ...} or null. Dumps also
+  // carry ok: whether the checksum matches (the caller decides what a mismatch
+  // means: reject live data, warn about a file).
   function classify(msg) {
     if (msg.length < 5 || msg[0] !== F0 || msg[1] !== YAMAHA) return null;
     const sub = msg[2] & 0xf0, ch = msg[2] & 0x0f, tt = msg[3];
@@ -280,18 +304,96 @@
       return { type: "param", ch, group: msg[3], pp: msg[4], vv: msg[5] };
     }
     if (sub !== 0x00) return null;
+    const ok = checksumOk(msg);
     if (tt === 0x03 && msg.length >= 101 && msg[4] === 0x00 && msg[5] === 0x5d) {
-      return { type: "vced", ch, data: msg.subarray(6, 99) };
+      return { type: "vced", ch, ok, data: msg.subarray(6, 99) };
     }
     if (tt === 0x04 && msg.length >= 4104 && msg[4] === 0x20 && msg[5] === 0x00) {
-      return { type: "vmem", ch, msg };
+      return { type: "vmem", ch, ok, msg };
     }
     if (tt === 0x7e && msg.length >= 17) {
-      if (magicAt(msg, 6, MAGIC_VOICE) && msg.length >= 41) return { type: "aced", ch, data: msg.subarray(16, 39) };
-      if (magicAt(msg, 6, MAGIC_PERF) && msg.length >= 128) return { type: "pced", ch, data: msg.subarray(16, 126) };
-      if (magicAt(msg, 6, MAGIC_PMEM) && msg.length >= 16 + 24 * 76) return { type: "pmem", ch, msg };
+      if (magicAt(msg, 6, MAGIC_VOICE) && msg.length >= 41) return { type: "aced", ch, ok, data: msg.subarray(16, 39) };
+      if (magicAt(msg, 6, MAGIC_PERF) && msg.length >= 128) return { type: "pced", ch, ok, data: msg.subarray(16, 126) };
+      if (magicAt(msg, 6, MAGIC_PMEM) && msg.length >= 16 + 24 * 76) return { type: "pmem", ch, ok, msg };
     }
     return null;
+  }
+
+  // Fold a file's classified messages into at most one voice and one
+  // performance (the last of each wins). A VCED with no ACED directly before
+  // it is a DX21/27/100-style voice: both cases start from the init voice, so
+  // nothing from a previously loaded voice leaks into the result.
+  function singlesFromMessages(msgs) {
+    let voice = null, perf = null, aced = null;
+    for (const m of msgs) {
+      if (m.type === "aced") aced = m.data;
+      else if (m.type === "vced") {
+        voice = decodeVced(m.data, aced ? decodeAced(aced, D.initVoice()) : D.initVoice());
+        aced = null;
+      } else if (m.type === "pced") perf = decodePced(m.data);
+    }
+    return { voice, perf };
+  }
+
+  /* ---- incoming parameter changes ----------------------------------------
+   * The unit echoes front-panel edits as parameter changes. These apply one
+   * to a voice / performance IN PLACE and return whether anything the editor
+   * shows changed. Values are held to the parameter's range, so a stray or
+   * foreign message can't leave the editor holding something it couldn't
+   * have set itself.
+   */
+  const lim = (vv, max) => Math.min(vv & 127, max);
+
+  function setNameChar(name, i, vv) {
+    const n = padName(name).split("");
+    n[i] = String.fromCharCode(vv & 127);
+    return cleanName(n.join("")).replace(/\s+$/, "");
+  }
+
+  function applyVoiceParam(v, group, pp, vv) {
+    if (group === D.GROUP_VCED) {
+      if (pp < 52) {
+        const [key, max] = D.VCED_OP_PARAMS[pp % 13];
+        v.ops[OP_FOR_SLOT[Math.floor(pp / 13)] - 1][key] = lim(vv, max);
+      } else if (pp < 77) {
+        const [key, max] = D.VCED_COMMON_PARAMS[pp - 52];
+        v[key] = lim(vv, max);
+      } else if (pp < 87) v.name = setNameChar(v.name, pp - 77, vv);
+      else if (pp < 93) v.peg[pp - 87] = vv & 127;
+      else return false;
+    } else if (group === D.GROUP_ACED) {
+      if (pp < 20) {
+        const [key, max] = D.ACED_OP_PARAMS[pp % 5];
+        v.ops[OP_FOR_SLOT[Math.floor(pp / 5)] - 1][key] = lim(vv, max);
+      } else if (pp < 23) {
+        const [key, max] = D.ACED_COMMON_PARAMS[pp - 20];
+        v[key] = lim(vv, max);
+      } else return false;   // 68 = remote switch etc.
+    } else return false;
+    tidyVoice(v);
+    return true;
+  }
+
+  function applyPerfParam(p, pp, vv) {
+    if (pp < 96) {
+      const s = p.insts[Math.floor(pp / 12)], off = pp % 12;
+      if (off === 1 || off === 2) {
+        // The voice number comes as two messages: the bank bit, then the low
+        // 7 bits. Each replaces only its own part, so the result is right
+        // whichever of them arrives and in either order. Between the two the
+        // number can briefly be one no voice has; report that as "nothing to
+        // show yet".
+        s.voice = off === 1 ? ((vv & 1) << 7) | (s.voice & 127) : (s.voice & 128) | (vv & 127);
+        return s.voice < 160;
+      }
+      const [key, max] = D.PCED_INST_PARAMS[off];
+      s[key] = lim(vv, max);
+    } else if (pp < 100) {
+      const [key, max] = D.PCED_COMMON_PARAMS[pp - 96];
+      p[key] = lim(vv, max);
+    } else if (pp < 110) p.name = setNameChar(p.name, pp - 100, vv);
+    else return false;
+    return true;
   }
 
   // Split a .syx file (possibly several concatenated messages) into messages.
@@ -306,12 +408,13 @@
   }
 
   root.TXC = {
-    checksum, cleanName, padName,
+    checksum, checksumOk, cleanName, padName,
     paramChange, recallMessages,
     requestVoice, requestPerf, requestUserBank, requestPerfBank,
     encodeVcedData, encodeAcedData, voiceDumps, decodeVced, decodeAced,
     encodePcedData, perfDump, decodePced,
     decodeVmemVoice, decodeVmem, decodePmemPerf, decodePmem,
-    classify, splitSysex,
+    classify, splitSysex, singlesFromMessages,
+    applyVoiceParam, applyPerfParam,
   };
 })(typeof window !== "undefined" ? window : globalThis);

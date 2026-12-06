@@ -25,8 +25,19 @@ Key facts that trip people up:
 - Factory names for banks A–D are hardcoded in `tx81z-data.js` (typed in from
   the owner's manual voice list); I-bank and PF names come from VMEM/PMEM
   scans, cached in localStorage under `tx81z:names:*`.
-- ACED fine is only 0–7 when coarse < 4 (encode clamps; UI shows the computed
-  ratio/Hz readout via `TXD.fineRatio` / `TXD.fixedFrequency`).
+- ACED fine is only 0–7 when coarse < 4. It is held there everywhere: on
+  decode (`tidyVoice`, which also lifts release rate 0 to 1), by the Fine and
+  Coarse sliders, and by the encoder. Not in `decodeAced` — the ACED arrives
+  before its VCED, when the coarse values are still the previous voice's. The
+  UI shows the computed ratio/Hz via `TXD.fineRatio` / `TXD.fixedFrequency`.
+- Front-panel edits are mirrored by `TXC.applyVoiceParam` / `applyPerfParam`
+  from the `TXD.*_PARAMS` tables (pp → field + range); test.html checks those
+  against the encoders. The message's channel is deliberately not filtered:
+  it is the unit's transmit channel, which need not match the receive channel
+  set in the editor (Edisyn ignores it too).
+- `classify` reports `ok` (checksum) on dumps. A live dump that fails is
+  dropped (a bad ACED takes its VCED with it); a file that fails still opens,
+  with a warning.
 - Portamento mode (VCED 65) is inverted: **0 = full-time, 1 = fingered**.
   Verified on hardware 2026-09; Edisyn models it as a flipped checkbox.
 

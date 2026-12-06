@@ -38,7 +38,11 @@
       --shadow: 0 1px 2px rgba(0,0,0,.5), 0 6px 18px rgba(0,0,0,.35);
     }
   }
+  /* a forced theme also has to steer what the browser draws itself
+     (scrollbars, checkboxes, select popups), or those keep the OS scheme */
+  :root[data-theme="light"] { color-scheme: light; }
   :root[data-theme="dark"] {
+    color-scheme: dark;
     --ground: #0b0c0d; --panel: #16181a; --panel-2: #1b1e21; --well: #101214;
     --ink: #d8dbdf; --ink-soft: #8b9097; --line: #2b2f34; --line-soft: #23262a;
     --accent: #f09040; --accent-soft: rgba(240,144,64,.13); --carrier: #3fc3d6;
@@ -284,8 +288,8 @@
       <div class="row2" id="lcd2">WELCOME TO 4 OP WORLD</div>
     </div>
     <div class="spacer"></div>
-    <div class="field"><label for="midiIn">MIDI In</label><select id="midiIn"></select></div>
-    <div class="field"><label for="midiOut">MIDI Out</label><select id="midiOut"></select></div>
+    <div class="field"><label for="midiIn">MIDI In</label><select id="midiIn"><option value="">— none —</option></select></div>
+    <div class="field"><label for="midiOut">MIDI Out</label><select id="midiOut"><option value="">— none —</option></select></div>
     <div class="field"><label for="midiCh">Channel</label><select id="midiCh"></select></div>
     <div class="led" id="led" title="MIDI status"></div>
     <button class="ghostbtn" id="themeBtn" title="Toggle light/dark">◐</button>
@@ -371,17 +375,37 @@
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+/* ------------------------------ prefs ----------------------------------- */
+// localStorage can be blocked (site data off) or hold junk; neither may stop
+// the editor from starting, so every read and write goes through here.
+const Prefs = {
+  text(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },
+  json(key, fallback) {
+    try {
+      const s = localStorage.getItem(key);
+      return s === null ? fallback : JSON.parse(s);
+    } catch (e) { return fallback; }
+  },
+  setText(key, value) { try { localStorage.setItem(key, value); } catch (e) {} },
+  setJson(key, value) { this.setText(key, JSON.stringify(value)); },
+  // a cached name list: always n strings, whatever was stored
+  names(key, n) {
+    const a = this.json(key, null);
+    return Array.from({ length: n }, (_, i) => (Array.isArray(a) && typeof a[i] === "string" ? a[i] : ""));
+  },
+};
+
 /* ------------------------------ theme ----------------------------------- */
 (function initTheme() {
   const saved = new URLSearchParams(location.search).get("theme") ||
-    localStorage.getItem("tx81z:theme");
+    Prefs.text("tx81z:theme");
   if (saved === "dark" || saved === "light") document.documentElement.dataset.theme = saved;
   $("themeBtn").addEventListener("click", () => {
     const cur = document.documentElement.dataset.theme ||
       (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     const next = cur === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
-    localStorage.setItem("tx81z:theme", next);
+    Prefs.setText("tx81z:theme", next);
   });
 })();
 
@@ -395,6 +419,13 @@ function status(msg, warn) {
 /* ------------------------------ Midi ------------------------------------ */
 const Midi = {
   access: null, in: null, out: null, channel: 0,
+  // The ports and channel the user chose: { in, out, ch }. Kept apart from
+  // what is bound right now, so a port that is unplugged for a while is still
+  // the one we look for when it comes back.
+  prefs: (() => {
+    const p = Prefs.json("tx81z:midi", {});
+    return p && typeof p === "object" ? p : {};
+  })(),
   _queue: [], _coalesced: new Map(), _timer: null,
   onSysex: null,
 
@@ -410,7 +441,7 @@ const Midi = {
   },
 
   refreshPorts() {
-    const prefs = JSON.parse(localStorage.getItem("tx81z:midi") || "{}");
+    const prefs = this.prefs;
     const fill = (sel, ports, wantId) => {
       sel.innerHTML = "";
       const none = document.createElement("option");
@@ -439,14 +470,21 @@ const Midi = {
     this.out = outId ? this.access.outputs.get(outId) : null;
     if (this.in) this.in.onmidimessage = (e) => this._onMessage(e);
     $("led").classList.toggle("ok", !!(this.in && this.out));
+  },
+
+  // The user picked a port (side = "in" | "out"). Whatever is bound on the
+  // other side counts as chosen too: they have seen it selected and left it.
+  // An unbound other side keeps its saved id, in case that port is only away.
+  choosePort(side, id) {
+    const other = side === "in" ? "out" : "in";
+    this.prefs[side] = id;
+    if (this[other]) this.prefs[other] = this[other].id;
+    const keep = this[other] ? this[other].id : "";
+    this._bind(side === "in" ? id : keep, side === "out" ? id : keep);
     this.savePrefs();
   },
 
-  savePrefs() {
-    localStorage.setItem("tx81z:midi", JSON.stringify({
-      in: this.in ? this.in.id : "", out: this.out ? this.out.id : "", ch: this.channel,
-    }));
-  },
+  savePrefs() { Prefs.setJson("tx81z:midi", this.prefs); },
 
   _onMessage(e) {
     const d = e.data;
@@ -456,14 +494,15 @@ const Midi = {
     if (m && this.onSysex) this.onSysex(m);
   },
 
-  // Paced queue. gap = ms to wait AFTER this message before the next.
-  enqueue(bytes, { gap = 30, coalesceKey } = {}) {
+  // Paced queue. gap = ms to wait AFTER this message before the next;
+  // onSent runs when the message actually leaves (it may wait in the queue).
+  enqueue(bytes, { gap = 30, coalesceKey, onSent } = {}) {
     if (!this.out) { status("No MIDI out selected", true); return; }
     if (coalesceKey && this._coalesced.has(coalesceKey)) {
       this._coalesced.get(coalesceKey).bytes = bytes;
       return;
     }
-    const item = { bytes, gap, coalesceKey };
+    const item = { bytes, gap, coalesceKey, onSent };
     this._queue.push(item);
     if (coalesceKey) this._coalesced.set(coalesceKey, item);
     if (!this._timer) this._pump();
@@ -473,7 +512,9 @@ const Midi = {
     const item = this._queue.shift();
     if (!item) { this._timer = null; return; }
     if (item.coalesceKey) this._coalesced.delete(item.coalesceKey);
-    try { this.out.send(item.bytes); blinkLed(); } catch (e) { status("MIDI send failed: " + e.message, true); }
+    let sent = false;
+    try { this.out.send(item.bytes); sent = true; } catch (e) { status("MIDI send failed: " + e.message, true); }
+    if (sent) { blinkLed(); if (item.onSent) item.onSent(); }
     this._timer = setTimeout(() => this._pump(), item.gap);
   },
 
@@ -489,8 +530,8 @@ function blinkLed() {
   ledTimer = setTimeout(() => led.classList.remove("blink"), 140);
 }
 
-$("midiIn").addEventListener("change", () => Midi._bind($("midiIn").value, Midi.out ? Midi.out.id : ""));
-$("midiOut").addEventListener("change", () => Midi._bind(Midi.in ? Midi.in.id : "", $("midiOut").value));
+$("midiIn").addEventListener("change", () => Midi.choosePort("in", $("midiIn").value));
+$("midiOut").addEventListener("change", () => Midi.choosePort("out", $("midiOut").value));
 (function fillCh() {
   const sel = $("midiCh");
   for (let i = 0; i < 16; i++) {
@@ -498,21 +539,23 @@ $("midiOut").addEventListener("change", () => Midi._bind(Midi.in ? Midi.in.id : 
     o.value = String(i); o.textContent = String(i + 1);
     sel.appendChild(o);
   }
-  sel.addEventListener("change", () => { Midi.channel = sel.value | 0; Midi.savePrefs(); });
+  sel.addEventListener("change", () => { Midi.channel = Midi.prefs.ch = sel.value | 0; Midi.savePrefs(); });
 })();
 
 /* ------------------------------ Store ----------------------------------- */
 const Store = {
   voice: TXD.initVoice(),
   perf: TXD.initPerformance(),
-  loc: null,          // { mode:'voice', bank, num } | { mode:'perf', num }
+  // Which stored patch each editor was recalled from (null = edit buffer /
+  // file / init). One per tab: they change independently.
+  loc: { voice: null, perf: null },   // voice: { bank, num } | null    perf: num | null
   names: {
-    I: JSON.parse(localStorage.getItem("tx81z:names:I") || "null") || Array(32).fill(""),
-    PF: JSON.parse(localStorage.getItem("tx81z:names:PF") || "null") || Array(24).fill(""),
+    I: Prefs.names("tx81z:names:I", 32),
+    PF: Prefs.names("tx81z:names:PF", 24),
   },
   saveNames() {
-    localStorage.setItem("tx81z:names:I", JSON.stringify(this.names.I));
-    localStorage.setItem("tx81z:names:PF", JSON.stringify(this.names.PF));
+    Prefs.setJson("tx81z:names:I", this.names.I);
+    Prefs.setJson("tx81z:names:PF", this.names.PF);
   },
   voiceName(value) {  // 0-159 -> "A01 GrandPiano"
     const bank = TXD.BANKS[Math.floor(value / 32)], num = value % 32;
@@ -525,10 +568,9 @@ function updateLcd() {
   const inVoice = $("tabVoice").classList.contains("on");
   const name = inVoice ? Store.voice.name : Store.perf.name;
   let locStr = "EDIT BUF";
-  if (Store.loc && Store.loc.mode === "voice" && inVoice)
-    locStr = TXD.BANKS[Store.loc.bank] + String(Store.loc.num + 1).padStart(2, "0");
-  if (Store.loc && Store.loc.mode === "perf" && !inVoice)
-    locStr = "PF" + String(Store.loc.num + 1).padStart(2, "0");
+  const { voice: vloc, perf: ploc } = Store.loc;
+  if (inVoice && vloc) locStr = TXD.BANKS[vloc.bank] + String(vloc.num + 1).padStart(2, "0");
+  if (!inVoice && ploc !== null) locStr = "PF" + String(ploc + 1).padStart(2, "0");
   $("lcd1").textContent = (locStr + "  " + name).padEnd(16);
   $("lcd2").textContent = inVoice ? "VOICE  MODE" : "PERFORM MODE";
 }
@@ -560,12 +602,17 @@ function sliderCell(parent, spec) {
   cell.append(lab, input, val);
   const fmt = spec.fmt || ((v) => String(v));
   const paint = () => { val.textContent = fmt(spec.get()); input.value = spec.get(); };
+  // A setter may hold the value back (Fine while Coarse is low), so compare
+  // and emit what was actually stored, not what the slider asked for.
   const commit = (v) => {
     v = clamp(v | 0, spec.min, spec.max);
-    if (v === spec.get()) { paint(); return; }
-    spec.set(v); paint(); refreshDerived();
+    const before = spec.get();
+    if (v !== before) spec.set(v);
+    paint();
+    if (spec.get() === before) return;
+    refreshDerived();
     if (spec.onEdit) spec.onEdit();
-    if (spec.emit) spec.emit(v);
+    if (spec.emit) spec.emit(spec.get());
   };
   input.addEventListener("input", () => commit(input.value | 0));
   paint();
@@ -939,8 +986,22 @@ function buildOpStrip(op) {
   const fread = document.createElement("div"); fread.className = "freqread"; fread.textContent = "—";
   fixCell.appendChild(fread);
   S("fixrg", "Fix Range", 0, 7, 1, "a");
-  S("crs", "Coarse", 0, 63, 11);
-  S("fin", "Fine", 0, 15, 2, "a");
+  // The unit only takes Fine 0-7 while Coarse is below 4 (the ratios under
+  // 1.00 and the lowest fixed step). Hold it there both ways: a Fine drag
+  // stops at 7, and taking Coarse below 4 pulls Fine down with it — sent
+  // ahead of the Coarse change, so the unit never sees the illegal pair.
+  const fineMax = () => (o().crs < 4 ? 7 : 15);
+  const emitFine = emitAced(appOp(op, 2));
+  sliderCell(cells, { key: "op" + op + ".crs", label: "Coarse", min: 0, max: 63,
+    get: () => o().crs, set: (v) => o().crs = v, emit: emitVced(vppOp(op, 11)),
+    onEdit: () => {
+      if (o().fin <= fineMax()) return;
+      o().fin = fineMax();
+      Reg.get("op" + op + ".fin").update();
+      emitFine(o().fin);
+    } });
+  sliderCell(cells, { key: "op" + op + ".fin", label: "Fine", min: 0, max: 15,
+    get: () => o().fin, set: (v) => o().fin = Math.min(v, fineMax()), emit: emitFine });
   S("det", "Detune", 0, 6, 12, undefined, (v) => (v - 3 > 0 ? "+" : "") + (v - 3));
   divider(cells);
   // waveform
@@ -1132,19 +1193,27 @@ function paintBankTabs() {
   [...$("bankTabs").children].forEach((b, i) => b.classList.toggle("on", i === currentBank));
 }
 
+// one row of a patch list; the name is set as text, never parsed as markup
+function patchRow(n, name, on, onClick) {
+  const btn = document.createElement("button");
+  const num = document.createElement("span");
+  num.className = "num"; num.textContent = String(n + 1).padStart(2, "0");
+  const nm = document.createElement("span");
+  nm.textContent = name || "· · ·";
+  btn.append(num, nm);
+  if (on) btn.classList.add("on");
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
 function paintVoiceList() {
   const list = $("voiceList");
   list.innerHTML = "";
-  const bank = TXD.BANKS[currentBank];
+  const bank = TXD.BANKS[currentBank], loc = Store.loc.voice;
   for (let n = 0; n < 32; n++) {
-    const btn = document.createElement("button");
-    const nm = bank === "I" ? (Store.names.I[n] || "· · ·") : TXD.FACTORY_NAMES[bank][n];
-    btn.innerHTML = '<span class="num">' + String(n + 1).padStart(2, "0") + "</span><span>" +
-      nm.replace(/</g, "&lt;") + "</span>";
-    if (Store.loc && Store.loc.mode === "voice" && Store.loc.bank === currentBank && Store.loc.num === n)
-      btn.classList.add("on");
-    btn.addEventListener("click", () => recallVoice(currentBank, n));
-    list.appendChild(btn);
+    const nm = bank === "I" ? Store.names.I[n] : TXD.FACTORY_NAMES[bank][n];
+    list.appendChild(patchRow(n, nm, !!loc && loc.bank === currentBank && loc.num === n,
+      () => recallVoice(currentBank, n)));
   }
 }
 
@@ -1152,15 +1221,14 @@ function paintPerfList() {
   const list = $("perfList");
   list.innerHTML = "";
   for (let n = 0; n < 24; n++) {
-    const btn = document.createElement("button");
-    const nm = Store.names.PF[n] || "· · ·";
-    btn.innerHTML = '<span class="num">' + String(n + 1).padStart(2, "0") + "</span><span>" +
-      nm.replace(/</g, "&lt;") + "</span>";
-    if (Store.loc && Store.loc.mode === "perf" && Store.loc.num === n) btn.classList.add("on");
-    btn.addEventListener("click", () => recallPerf(n));
-    list.appendChild(btn);
+    list.appendChild(patchRow(n, Store.names.PF[n], Store.loc.perf === n, () => recallPerf(n)));
   }
 }
+
+// Every change of "where this came from" goes through these, so the list
+// highlight and the LCD can't fall out of step with it.
+function setVoiceLoc(loc) { Store.loc.voice = loc; paintVoiceList(); updateLcd(); }
+function setPerfLoc(num) { Store.loc.perf = num; paintPerfList(); updateLcd(); }
 
 /* ------------------------------ recall ------------------------------------ */
 function requireOut() {
@@ -1168,34 +1236,74 @@ function requireOut() {
   return true;
 }
 
+// Anything that waits for the unit to answer needs the input as well.
+function requireReply() {
+  if (!requireOut()) return false;
+  if (!Midi.in) { status("No MIDI in selected — pick one so the unit's reply can be read", true); return false; }
+  return true;
+}
+
+// Reply watchdog. Armed when a dump request actually leaves the queue and
+// cleared by the dump it asked for; if that never comes, say so rather than
+// leave "waiting…" on screen. type = the classify() type that answers it.
+const REPLY_MS = 2000, BANK_REPLY_MS = 6000;   // a VMEM dump alone is ~1.3 s on the wire
+let awaiting = null;   // { type, timer }
+function expectReply(type, ms, onTimeout) {
+  if (awaiting) clearTimeout(awaiting.timer);
+  const timer = setTimeout(() => {
+    awaiting = null;
+    if (onTimeout) onTimeout();
+    status("No reply from the unit — check MIDI In, the channel, and that EXCLUSIVE is ON", true);
+  }, ms);
+  awaiting = { type, timer };
+}
+function gotReply(type) {
+  if (!awaiting || awaiting.type !== type) return;
+  clearTimeout(awaiting.timer);
+  awaiting = null;
+}
+function request(bytes, type, ms, onTimeout) {
+  Midi.enqueue(bytes, { gap: 40, onSent: () => expectReply(type, ms, onTimeout) });
+}
+
 // The unit needs ~0.5s after a program change before it will answer a dump
-// request reliably (Edisyn uses 500ms).
+// request reliably (Edisyn uses 500ms). If the dump never comes the editor
+// still holds the previous patch, so the slot label is taken back.
 function recallVoice(bank, num) {
-  if (!requireOut()) return;
+  if (!requireReply()) return;
   const [table, sw, pc] = TXC.recallMessages(Midi.channel, bank * 32 + num);
   Midi.enqueue(table, { gap: 40 });
   Midi.enqueue(sw, { gap: 40 });
   Midi.enqueue(pc, { gap: 600 });
-  Midi.enqueue(TXC.requestVoice(Midi.channel), { gap: 40 });
-  Store.loc = { mode: "voice", bank, num };
-  paintVoiceList();
+  request(TXC.requestVoice(Midi.channel), "vced", REPLY_MS, () => setVoiceLoc(null));
+  setVoiceLoc({ bank, num });
   status("Recalled " + TXD.BANKS[bank] + String(num + 1).padStart(2, "0") + " — waiting for dump…");
 }
 
 function recallPerf(num) {
-  if (!requireOut()) return;
+  if (!requireReply()) return;
   const [table, sw, pc] = TXC.recallMessages(Midi.channel, 160 + num);
   Midi.enqueue(table, { gap: 40 });
   Midi.enqueue(sw, { gap: 40 });
   Midi.enqueue(pc, { gap: 600 });
-  Midi.enqueue(TXC.requestPerf(Midi.channel), { gap: 40 });
-  Store.loc = { mode: "perf", num };
-  paintPerfList();
+  request(TXC.requestPerf(Midi.channel), "pced", REPLY_MS, () => setPerfLoc(null));
+  setPerfLoc(num);
   status("Recalled PF" + String(num + 1).padStart(2, "0") + " — waiting for dump…");
 }
 
 /* ------------------------------ receive ----------------------------------- */
+let acedWasBad = false;   // a damaged ACED spoils the VCED that follows it
 Midi.onSysex = (m) => {
+  if (m.type !== "param") gotReply(m.type);
+  // A dump that fails its checksum is not applied: it is live data, and
+  // asking again is cheap. The voice comes as ACED + VCED; half of one is a
+  // mix of two voices, so a bad ACED takes its VCED with it.
+  if (m.ok === false || (m.type === "vced" && acedWasBad)) {
+    acedWasBad = m.type === "aced";
+    status("Checksum error in the dump from the unit — ignored; request it again", true);
+    return;
+  }
+  acedWasBad = false;
   switch (m.type) {
     case "aced":
       Store.voice = TXC.decodeAced(m.data, Store.voice);
@@ -1231,70 +1339,24 @@ Midi.onSysex = (m) => {
       status("Received PF bank (24 performances) — names updated");
       break;
     }
-    case "param":
-      // front-panel edit on the unit, echoed to MIDI — mirror it in the editor
-      if (applyParamFromUnit(m.group, m.pp, m.vv)) {
+    case "param": {
+      // Front-panel edit on the unit, echoed to MIDI — mirror it in the
+      // editor. The pp -> field maps and range limits live in the core
+      // (TXD.*_PARAMS, TXC.applyVoiceParam / applyPerfParam). The message's
+      // channel is deliberately not checked: it is the unit's transmit
+      // channel, which need not be the receive channel set here (Edisyn
+      // ignores it too).
+      const shown = m.group === TXD.GROUP_PCED
+        ? TXC.applyPerfParam(Store.perf, m.pp, m.vv)
+        : TXC.applyVoiceParam(Store.voice, m.group, m.pp, m.vv);
+      if (shown) {
         repaintAll();
         status("Unit edit mirrored (group " + m.group.toString(16) + " pp " + m.pp + " = " + m.vv + ")");
       }
       break;
+    }
   }
 };
-
-/* ---------------------- incoming param-change mirror ----------------------
- * Field order matches the dump layouts in tx81z-core.js. */
-const VCED_OP_FIELDS = ["ar", "d1r", "d2r", "rr", "d1l", "ls", "rs", "ebs", "ame", "kvs", "out", "crs", "det"];
-const VCED_COMMON_FIELDS = ["alg", "fb", "lfs", "lfd", "pmd", "amd", "sync", "lfw", "pms", "ams", "trps",
-  "mono", "pbr", "portm", "portt", "fcvol", "sus", "porta", "chorus",
-  "mwp", "mwa", "bcp", "bca", "bcpb", "bceb"];
-const ACED_OP_FIELDS = ["fix", "fixrg", "fin", "opw", "shft"];
-const PCED_INST_FIELDS = ["maxnotes", null, null, "ch", "low", "high", "det", "shift", "vol", "out", "lfo", "micro"];
-const OP_FOR_SLOT = [4, 2, 3, 1];
-const pendingVoiceMsb = new Array(8).fill(0);
-
-function applyParamFromUnit(group, pp, vv) {
-  const v = Store.voice, p = Store.perf;
-  if (group === TXD.GROUP_VCED) {
-    if (pp < 52) {
-      v.ops[OP_FOR_SLOT[Math.floor(pp / 13)] - 1][VCED_OP_FIELDS[pp % 13]] = vv;
-    } else if (pp < 77) {
-      v[VCED_COMMON_FIELDS[pp - 52]] = vv;
-    } else if (pp < 87) {
-      const n = TXC.padName(v.name).split("");
-      n[pp - 77] = String.fromCharCode(vv);
-      v.name = TXC.cleanName(n.join("")).replace(/\s+$/, "");
-    } else if (pp < 93) {
-      v.peg[pp - 87] = vv;
-    } else return false;
-    return true;
-  }
-  if (group === TXD.GROUP_ACED) {
-    if (pp < 20) v.ops[OP_FOR_SLOT[Math.floor(pp / 5)] - 1][ACED_OP_FIELDS[pp % 5]] = vv;
-    else if (pp === 20) v.rev = vv;
-    else if (pp === 21) v.fcp = vv;
-    else if (pp === 22) v.fca = vv;
-    else return false;   // 68 = remote switch etc.
-    return true;
-  }
-  if (group === TXD.GROUP_PCED) {
-    if (pp < 96) {
-      const inst = Math.floor(pp / 12), off = pp % 12, s = p.insts[inst];
-      if (off === 1) { pendingVoiceMsb[inst] = vv & 1; return false; }
-      if (off === 2) { s.voice = ((pendingVoiceMsb[inst] << 7) | (vv & 127)) % 160; return true; }
-      s[PCED_INST_FIELDS[off]] = vv;
-    } else if (pp === 96) p.microtable = vv;
-    else if (pp === 97) p.assign = vv;
-    else if (pp === 98) p.effect = vv;
-    else if (pp === 99) p.microkey = vv;
-    else if (pp < 110) {
-      const n = TXC.padName(p.name).split("");
-      n[pp - 100] = String.fromCharCode(vv);
-      p.name = TXC.cleanName(n.join("")).replace(/\s+$/, "");
-    } else return false;
-    return true;
-  }
-  return false;
-}
 
 /* ------------------------------ send/save --------------------------------- */
 function sendVoice() {
@@ -1319,15 +1381,15 @@ function saveBlob(bytes, filename) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
-$("vGet").addEventListener("click", () => { if (!requireOut()) return; Midi.enqueue(TXC.requestVoice(Midi.channel), { gap: 40 }); status("Requested voice edit buffer…"); });
+$("vGet").addEventListener("click", () => { if (!requireReply()) return; request(TXC.requestVoice(Midi.channel), "vced", REPLY_MS); status("Requested voice edit buffer…"); });
 $("vSend").addEventListener("click", sendVoice);
 $("vInit").addEventListener("click", () => {
   if (!confirm("Reset the editor to INIT VOICE?")) return;
-  Store.voice = TXD.initVoice(); Store.loc = null;
-  repaintAll(); paintVoiceList();
+  Store.voice = TXD.initVoice(); setVoiceLoc(null);
+  repaintAll();
   status("Init voice loaded (not sent — press Send)");
 });
-$("vScanI").addEventListener("click", () => { if (!requireOut()) return; Midi.enqueue(TXC.requestUserBank(Midi.channel), { gap: 40 }); status("Requested user bank I…"); });
+$("vScanI").addEventListener("click", () => { if (!requireReply()) return; request(TXC.requestUserBank(Midi.channel), "vmem", BANK_REPLY_MS); status("Requested user bank I…"); });
 $("vSave").addEventListener("click", () => {
   const [aced, vced] = TXC.voiceDumps(0, Store.voice);
   const out = new Uint8Array(aced.length + vced.length);
@@ -1335,49 +1397,57 @@ $("vSave").addEventListener("click", () => {
   saveBlob(out, (TXC.cleanName(Store.voice.name).trim().replace(/\W+/g, "_") || "voice") + ".syx");
 });
 
-$("pGet").addEventListener("click", () => { if (!requireOut()) return; Midi.enqueue(TXC.requestPerf(Midi.channel), { gap: 40 }); status("Requested performance edit buffer…"); });
+$("pGet").addEventListener("click", () => { if (!requireReply()) return; request(TXC.requestPerf(Midi.channel), "pced", REPLY_MS); status("Requested performance edit buffer…"); });
 $("pSend").addEventListener("click", sendPerf);
 $("pInit").addEventListener("click", () => {
   if (!confirm("Reset the editor to INIT PERF?")) return;
-  Store.perf = TXD.initPerformance(); Store.loc = null;
-  repaintAll(); paintPerfList();
+  Store.perf = TXD.initPerformance(); setPerfLoc(null);
+  repaintAll();
   status("Init performance loaded (not sent — press Send)");
 });
-$("pScan").addEventListener("click", () => { if (!requireOut()) return; Midi.enqueue(TXC.requestPerfBank(Midi.channel), { gap: 40 }); status("Requested PF bank…"); });
+$("pScan").addEventListener("click", () => { if (!requireReply()) return; request(TXC.requestPerfBank(Midi.channel), "pmem", BANK_REPLY_MS); status("Requested PF bank…"); });
 $("pSave").addEventListener("click", () => {
   saveBlob(TXC.perfDump(0, Store.perf),
     (TXC.cleanName(Store.perf.name).trim().replace(/\W+/g, "_") || "performance") + ".syx");
 });
 
 /* ------------------------------ file open --------------------------------- */
+// Which tab's Open button was used. A file can hold both kinds (an all-data
+// dump has the voice bank and the performance bank); this picks the one shown.
 let fileTarget = "voice";
 $("vOpen").addEventListener("click", () => { fileTarget = "voice"; $("filePick").click(); });
 $("pOpen").addEventListener("click", () => { fileTarget = "perf"; $("filePick").click(); });
 
 $("filePick").addEventListener("change", async () => {
-  const f = $("filePick").files[0];
+  const f = $("filePick").files[0], target = fileTarget;
   $("filePick").value = "";
   if (!f) return;
   const bytes = new Uint8Array(await f.arrayBuffer());
-  const msgs = TXC.splitSysex(bytes).map(TXC.classify).filter(Boolean);
+  const msgs = TXC.splitSysex(bytes).map((m) => TXC.classify(m)).filter(Boolean);
   if (!msgs.length) { status("No recognizable TX81Z sysex in " + f.name, true); return; }
+  // Unlike a live dump, a file with a bad checksum is still opened (plenty of
+  // patch collections have one) — but not silently.
+  const damaged = msgs.some((m) => m.ok === false) ? " — checksum mismatch, the file may be damaged" : "";
 
   const vmem = msgs.find((m) => m.type === "vmem");
   const pmem = msgs.find((m) => m.type === "pmem");
-  if (vmem) { openBankDialog(f.name, TXC.decodeVmem(vmem.msg), "voice"); return; }
-  if (pmem) { openBankDialog(f.name, TXC.decodePmem(pmem.msg), "perf"); return; }
-
-  let loaded = null;
-  for (const m of msgs) {
-    if (m.type === "aced") { Store.voice = TXC.decodeAced(m.data, Store.voice); loaded = "voice"; }
-    if (m.type === "vced") { Store.voice = TXC.decodeVced(m.data, Store.voice); loaded = "voice"; }
-    if (m.type === "pced") { Store.perf = TXC.decodePced(m.data); loaded = "perf"; }
+  if (vmem || pmem) {
+    if (pmem && (target === "perf" || !vmem)) openBankDialog(f.name, TXC.decodePmem(pmem.msg), "perf");
+    else openBankDialog(f.name, TXC.decodeVmem(vmem.msg), "voice");
+    if (damaged) status("Opened " + f.name + damaged, true);
+    return;
   }
-  if (!loaded) { status("Nothing loadable in " + f.name, true); return; }
-  Store.loc = null;
+
+  const { voice, perf } = TXC.singlesFromMessages(msgs);
+  if (!voice && !perf) { status("Nothing loadable in " + f.name, true); return; }
+  if (voice) { Store.voice = voice; setVoiceLoc(null); }
+  if (perf) { Store.perf = perf; setPerfLoc(null); }
+  // show what was loaded; a file with one of each stays on the tab it was opened from
+  const show = (target === "perf" ? perf : voice) ? target : (voice ? "voice" : "perf");
+  showTab(show);
   repaintAll();
-  status("Loaded " + (loaded === "voice" ? Store.voice.name : Store.perf.name) + " from " + f.name +
-    " (press Send to hear it)");
+  status("Loaded " + (show === "voice" ? Store.voice.name : Store.perf.name) + " from " + f.name +
+    " (press Send to hear it)" + damaged, !!damaged);
 });
 
 function openBankDialog(title, items, kind) {
@@ -1391,15 +1461,15 @@ function openBankDialog(title, items, kind) {
     b.addEventListener("click", () => {
       if (kind === "voice") {
         Store.voice = JSON.parse(JSON.stringify(item));
-        Store.voice.ops.forEach((o) => { if (o.rr === 0) o.rr = 1; });
+        setVoiceLoc(null);
         showTab("voice");
         if ($("bankDialogSend").checked) sendVoice();
       } else {
         Store.perf = JSON.parse(JSON.stringify(item));
+        setPerfLoc(null);
         showTab("perf");
         if ($("bankDialogSend").checked) sendPerf();
       }
-      Store.loc = null;
       repaintAll();
       status("Loaded " + item.name + " from bank file");
     });
@@ -1468,8 +1538,10 @@ paintVoiceList();
 paintPerfList();
 buildKeyboard();
 repaintAll();
-Midi.init();
+// "Ready" first: Midi.init() reports a missing Web MIDI straight away, and
+// that has to be the message left standing.
 status("Ready — pick MIDI ports, then click a patch to recall it");
+Midi.init();
 </script>
 </body>
 </html>
